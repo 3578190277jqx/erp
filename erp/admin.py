@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Organization, Membership, CollaborationRoute, EvidenceState
+from .models import Organization, Membership, CollaborationRoute, EvidenceState, RolePermissionOverride
 
 admin.site.site_header = '栖木 ERP · 系统管理'
 admin.site.site_title = '栖木 ERP'
@@ -24,6 +24,14 @@ class MembershipAdmin(admin.ModelAdmin):
 class CollaborationRouteAdmin(admin.ModelAdmin):
     list_display=['source','target','enabled']
     list_filter=['enabled','source','target']
+
+
+@admin.register(RolePermissionOverride)
+class RolePermissionOverrideAdmin(admin.ModelAdmin):
+    list_display=['organization','role','module','action','allowed','updated_by','updated_at']
+    list_filter=['organization','role','module','allowed']
+    search_fields=['=module','=action']
+    readonly_fields=['updated_at']
 
 
 @admin.register(EvidenceState)

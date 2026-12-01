@@ -6,6 +6,8 @@ from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db import models
 
+from .permission_catalog import MODULE_KEYS, actions_for
+
 
 def money_field(label, default=0):
     return models.DecimalField(label, max_digits=14, decimal_places=2, default=default,
@@ -64,6 +66,56 @@ class Membership(models.Model):
 
     def __str__(self):
         return f'{self.user} · {self.organization} · {self.get_role_display()}'
+
+
+class RolePermissionOverride(models.Model):
+    """组织级角色权限调整，只覆盖 permission_catalog 明确列出的模块与动作。
+
+    没有记录时沿用内置矩阵；记录值为最终结论，不叠加、不继承成员个人设置。
+    """
+    organization = models.ForeignKey(Organization, verbose_name='组织', on_delete=models.PROTECT,
+                                     related_name='permission_overrides')
+    role = models.CharField('角色', max_length=20, choices=ROLES)
+    module = models.CharField('业务模块', max_length=20)
+    action = models.CharField('动作', max_length=20)
+    allowed = models.BooleanField('允许', default=True)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, verbose_name='最后调整人', null=True, blank=True,
+                                   on_delete=models.SET_NULL, related_name='+')
+    updated_at = models.DateTimeField('调整时间', auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['organization', 'role', 'module', 'action'],
+                                              name='unique_permission_override')]
+        ordering = ['organization', 'role', 'module', 'action']
+        verbose_name = '角色权限调整'
+        verbose_name_plural = '角色权限调整'
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.module and self.module not in MODULE_KEYS:
+            errors['module'] = '未知的业务模块。'
+        elif self.action and self.action not in actions_for(self.module):
+            errors['action'] = '该模块不支持此动作。'
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        verdict = '允许' if self.allowed else '禁止'
+        return f'{self.organization} · {self.get_role_display()} · {self.module}.{self.action} · {verdict}'
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        _forget_adjustment_cache()
+
+    def delete(self, *args, **kwargs):
+        super().delete(*args, **kwargs)
+        _forget_adjustment_cache()
+
+
+def _forget_adjustment_cache():
+    from .permissions import invalidate_overrides
+    invalidate_overrides()
 
 
 class Record(models.Model):

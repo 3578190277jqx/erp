@@ -10,6 +10,8 @@ from .registry import MODULES
 
 PLAN_TYPE = 'payment_plans'
 PLAN_TITLE = '分期收款计划'
+PERMISSION_TYPE = 'permissions'
+PERMISSION_TITLE = '组织权限'
 ATTACHMENT_ACTIONS = {
     'delete_attachment':('deleted_at','已记录删除附件'),
     'stop_sharing_attachment':('archived_at','已记录停止共享'),
@@ -45,12 +47,15 @@ def _legacy_plan(event):
 def audit_subject(event):
     if event.object_type==PLAN_TYPE or _legacy_plan(event):
         return m.PaymentPlan,PLAN_TITLE
+    if event.object_type==PERMISSION_TYPE:
+        return None,PERMISSION_TITLE
     module=MODULES.get(event.object_type)
     return (module.model,module.title) if module else (None,event.object_type)
 
 
 def audit_type_title(key):
     if key==PLAN_TYPE:return PLAN_TITLE
+    if key==PERMISSION_TYPE:return PERMISSION_TITLE
     module=MODULES.get(key)
     return module.title if module else key
 

@@ -2,11 +2,14 @@ from datetime import date
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 from erp import models as m
+from erp.permissions import begin_request
 
 
 @override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
 class ERPTestCase(TestCase):
     def setUp(self):
+        # Permission adjustments are cached per request; each test starts fresh.
+        begin_request()
         self.org = m.Organization.objects.create(name='杭州门店')
         self.admin = User.objects.create_superuser('admin', password='test-pass-2026')
         self.sales = User.objects.create_user('sales', password='test-pass-2026')

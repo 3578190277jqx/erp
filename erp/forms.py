@@ -37,12 +37,12 @@ def responsible_users(user, module, organization):
     if not organization:
         return User.objects.none()
     own_only = not any(member.scope != 'own' and organization.pk in member_orgs(member)
-                       and role_allows(member.role, module, 'edit') for member in user.memberships.all())
+                       and role_allows(member.role, module, 'edit', organization.pk) for member in user.memberships.all())
     if own_only:
         return User.objects.filter(pk=user.pk)
     ids = {user.pk}
     for member in m.Membership.objects.select_related('user'):
-        if organization.pk in member_orgs(member) and role_allows(member.role, module, 'view'):
+        if organization.pk in member_orgs(member) and role_allows(member.role, module, 'view', organization.pk):
             ids.add(member.user_id)
     return User.objects.filter(pk__in=ids, is_active=True)
 

@@ -162,8 +162,8 @@ class CollaborationOwnershipTests(ERPTestCase):
         from unittest.mock import patch
         from erp.permissions import role_allows
         from erp.services import collaboration
-        def policy(role,module,action):
-            return False if module=='handoffs' and action=='withdraw' else role_allows(role,module,action)
+        def policy(role,module,action,organization_id=None):
+            return False if module=='handoffs' and action=='withdraw' else role_allows(role,module,action,organization_id)
         with patch('erp.permissions.role_allows',side_effect=policy):
             self.assertNotIn('withdraw',dict(collaboration.handoff_actions(self.sales,self.handoff)))
             self.client.force_login(self.sales)
