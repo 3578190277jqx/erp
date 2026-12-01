@@ -1,7 +1,8 @@
 """Executed on a real PostgreSQL service in CI; SQLite cannot prove row locking."""
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 from unittest import skipUnless
+from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.db import connection,connections,close_old_connections
@@ -229,3 +230,57 @@ class PostgreSQLBusinessRaces(TransactionTestCase):
         item.refresh_from_db();handoff.refresh_from_db()
         self.assertIsNotNone(item.deleted_at);self.assertEqual(handoff.version,1)
         self.assertEqual(evidence.evidence_epoch(handoff),1)
+
+
+@skipUnless(connection.vendor=='postgresql','Real PostgreSQL membership races')
+@override_settings(PASSWORD_HASHERS=['django.contrib.auth.hashers.MD5PasswordHasher'])
+class PostgreSQLPermissionRaces(TransactionTestCase):
+    """Two simultaneous boss changes must keep exactly one boss."""
+
+    def setUp(self):
+        from erp.services import access
+        self.access=access
+        self.org=m.Organization.objects.create(name='并发门店')
+        self.actor=User.objects.create_superuser('perm-admin',password='test-only')
+        self.first=m.Membership.objects.create(user=User.objects.create_user('boss-a'),
+                                               organization=self.org,role='boss',scope='org')
+        self.second=m.Membership.objects.create(user=User.objects.create_user('boss-b'),
+                                                organization=self.org,role='boss',scope='org')
+
+    def compete(self,act):
+        """Both threads must reach the boss re-check before either one writes.
+
+        The per-organization lock serializes them, so the barrier placed inside
+        the guard can only break; that break is asserted as the proof that the
+        second transaction re-checked the count after the first commit.
+        """
+        barrier=Barrier(2);original=self.access._last_boss;arrivals=[]
+        def probed(membership):
+            value=original(membership)
+            try:
+                barrier.wait(timeout=2);arrivals.append('together')
+            except BrokenBarrierError:
+                arrivals.append('serialized')
+            return value
+        def run(pk):
+            close_old_connections()
+            try:
+                actor=User.objects.get(pk=self.actor.pk)
+                membership=m.Membership.objects.get(pk=pk)
+                try:
+                    act(actor,membership);return 'committed'
+                except ValidationError:return 'rejected'
+            finally:connections.close_all()
+        with patch.object(self.access,'_last_boss',side_effect=probed):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results=list(pool.map(run,[self.first.pk,self.second.pk]))
+        self.assertEqual(arrivals,['serialized','serialized'])
+        self.assertCountEqual(results,['committed','rejected'])
+
+    def test_concurrent_demotions_keep_one_boss(self):
+        self.compete(lambda actor,membership:self.access.amend_membership(actor,membership,'sales','org'))
+        self.assertEqual(m.Membership.objects.filter(organization=self.org,role='boss').count(),1)
+
+    def test_concurrent_removals_keep_one_boss(self):
+        self.compete(lambda actor,membership:self.access.remove_membership(actor,membership))
+        self.assertEqual(m.Membership.objects.filter(organization=self.org,role='boss').count(),1)

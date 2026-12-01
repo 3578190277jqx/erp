@@ -144,10 +144,52 @@ class PermissionConsoleTests(ERPTestCase):
                                     {'organization': self.org.pk, 'role': 'sales', 'perm': perms})
         self.assertEqual(response.status_code, 302)
         rows = {(row.module, row.action): row.allowed for row in m.RolePermissionOverride.objects.all()}
-        self.assertEqual(rows, {('customers', 'create'): False, ('finance', 'view'): True})
+        # 跟进默认沿用客户；客户“新增”取消后，跟进仍按本次提交的勾选保留，
+        # 因此显式写入一条子模块例外，重新打开矩阵时与提交意图一致。
+        self.assertEqual(rows, {('customers', 'create'): False, ('followups', 'create'): True,
+                                ('finance', 'view'): True})
         self.assertTrue(self.permissions_events('permission_override').exists())
         self.assertFalse(permissions.can(self.sales, 'customers', 'create', self.org))
+        self.assertTrue(permissions.can(self.sales, 'followups', 'create', self.org))
         self.assertTrue(permissions.can(self.sales, 'finance', 'view', self.org))
+
+    def test_saving_the_effective_matrix_is_idempotent_for_child_modules(self):
+        m.RolePermissionOverride.objects.create(organization=self.org, role='sales', module='customers',
+                                                action='create', allowed=False)
+        permissions.invalidate_overrides()
+
+        def effective_perms():
+            return [f'{module}.{action}' for module in MODULE_TITLES for action in actions_for(module)
+                    if permissions.role_allows('sales', module, action, self.org.pk)]
+
+        self.client.force_login(self.manager)
+        self.client.post(reverse('permission_matrix'),
+                         {'organization': self.org.pk, 'role': 'sales', 'perm': effective_perms()})
+        self.assertEqual([(row.module, row.action, row.allowed) for row in m.RolePermissionOverride.objects.all()],
+                         [('customers', 'create', False)])
+        self.client.post(reverse('permission_matrix'),
+                         {'organization': self.org.pk, 'role': 'sales', 'perm': effective_perms()})
+        self.assertEqual(m.RolePermissionOverride.objects.count(), 1)
+
+    def test_child_module_can_stay_allowed_while_the_parent_is_denied(self):
+        perms = [f'{module}.{action}' for module in MODULE_TITLES for action in actions_for(module)
+                 if base_allows('sales', module, action)]
+        perms.remove('customers.create')
+        self.client.force_login(self.manager)
+        self.client.post(reverse('permission_matrix'),
+                         {'organization': self.org.pk, 'role': 'sales', 'perm': perms})
+        rows = {(row.module, row.action): row.allowed for row in m.RolePermissionOverride.objects.all()}
+        self.assertEqual(rows, {('customers', 'create'): False, ('followups', 'create'): True})
+        self.assertFalse(permissions.can(self.sales, 'customers', 'create', self.org))
+        self.assertTrue(permissions.can(self.sales, 'followups', 'create', self.org))
+        # 重新打开矩阵时，子模块显示的就是保存意图。
+        response = self.client.get(reverse('organizations') + '?role=sales')
+        row = next(item for item in response.context['matrix'] if item['key'] == 'followups')
+        cell = next(cell for cell in row['cells'] if cell['action'] == 'create')
+        self.assertTrue(cell['allowed'])
+        self.assertTrue(cell['adjusted'])
+        denied = next(item for item in response.context['matrix'] if item['key'] == 'customers')
+        self.assertFalse(next(cell for cell in denied['cells'] if cell['action'] == 'create')['allowed'])
 
     def test_posting_the_default_matrix_removes_adjustments(self):
         m.RolePermissionOverride.objects.create(organization=self.org, role='sales', module='customers', action='create', allowed=False)
@@ -250,18 +292,35 @@ class PermissionConsoleTests(ERPTestCase):
         self.assertFalse(m.Membership.objects.filter(pk=membership.pk).exists())
         self.assertTrue(self.permissions_events('membership_removed').exists())
 
-    def test_add_member_creates_role_and_denies_duplicate(self):
-        from django.contrib.auth.models import User
-        account = User.objects.create_user('newcomer', password='test-pass-2026')
+    def test_add_member_appends_a_second_role_to_an_existing_member(self):
+        membership = m.Membership.objects.get(user=self.peer, organization=self.org)
         self.client.force_login(self.manager)
         response = self.client.post(reverse('permission_member_add'),
-                                    {'organization': self.org.pk, 'account': account.pk, 'role': 'sales', 'scope': 'org'})
+                                    {'organization': self.org.pk, 'account': self.peer.pk,
+                                     'role': 'designer', 'scope': 'org'})
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(m.Membership.objects.filter(user=account, organization=self.org, role='sales').exists())
+        self.assertEqual(sorted(m.Membership.objects.filter(user=self.peer, organization=self.org)
+                                .values_list('role', flat=True)), ['designer', 'sales'])
         self.assertTrue(self.permissions_events('membership_added').exists())
+        # 同一角色不能重复追加
         self.client.post(reverse('permission_member_add'),
-                         {'organization': self.org.pk, 'account': account.pk, 'role': 'sales', 'scope': 'org'})
-        self.assertEqual(m.Membership.objects.filter(user=account, organization=self.org, role='sales').count(), 1)
+                         {'organization': self.org.pk, 'account': self.peer.pk, 'role': 'designer', 'scope': 'org'})
+        self.assertEqual(m.Membership.objects.filter(user=self.peer, organization=self.org, role='designer').count(), 1)
+        self.assertTrue(membership.pk)
+        response = self.client.get(reverse('organizations'))
+        labels = dict(response.context['accounts'])
+        self.assertIn('已拥有：导购、设计师', labels[self.peer.pk])
+
+    def test_membership_audit_shares_one_grant_id(self):
+        membership = m.Membership.objects.get(user=self.peer, organization=self.org)
+        self.client.force_login(self.manager)
+        self.client.post(reverse('permission_member', args=[membership.pk]), {'role': 'designer', 'scope': 'org'})
+        self.client.post(reverse('permission_member_remove', args=[membership.pk]))
+        events = list(m.AuditEvent.objects.filter(object_type='permissions').order_by('pk'))
+        self.assertEqual({event.code for event in events}, {f'MEM-{membership.pk}'})
+        self.assertEqual({event.object_id for event in events}, {membership.pk})
+        self.assertEqual([event.action for event in events], ['membership_updated', 'membership_removed'])
+        self.assertEqual(events[1].before['membership'], membership.pk)
 
     def test_service_guards_reject_invalid_roles_and_scopes(self):
         membership = m.Membership.objects.get(user=self.peer, organization=self.org)
@@ -271,3 +330,99 @@ class PermissionConsoleTests(ERPTestCase):
             access.amend_membership(self.manager, membership, 'sales', 'galaxy')
         with self.assertRaises(PermissionDenied):
             access.save_matrix(self.sales, self.org, 'sales', {})
+
+
+class ExportAdjustmentTests(ERPTestCase):
+    def factory_handoff(self):
+        from django.contrib.auth.models import User
+        from erp.services import collaboration
+        factory = m.Organization.objects.create(name='接单工厂', kind='factory')
+        receiver = User.objects.create_user('factory-engineer', password='test-pass-2026')
+        m.Membership.objects.create(user=receiver, organization=factory, role='engineer', scope='org')
+        m.CollaborationRoute.objects.create(source=self.org, target=factory)
+        order = self.order(status='confirmed')
+        m.OrderLine.objects.create(order=order, name='柜体', quantity=1, unit_price=1000, line_total=1000)
+        return factory, receiver, collaboration.send_handoff(self.admin, order, factory, order.version)
+
+    def test_export_follows_the_per_organization_export_permission(self):
+        other = m.Organization.objects.create(name='宁波门店')
+        m.Membership.objects.create(user=self.sales, organization=other, role='sales', scope='org')
+        m.Customer.objects.create(organization=other, owner=self.sales, name='宁波客户', phone='13900000000')
+        m.RolePermissionOverride.objects.create(organization=other, role='sales', module='customers',
+                                                action='export', allowed=False)
+        permissions.invalidate_overrides()
+        self.client.force_login(self.sales)
+        exported = self.client.get('/modules/customers/export/').content.decode('utf-8-sig')
+        self.assertIn('林女士', exported)
+        self.assertNotIn('宁波客户', exported)
+        self.assertContains(self.client.get('/modules/customers/'), '宁波客户')
+
+    def test_incoming_handoff_export_respects_the_factory_adjustment(self):
+        factory, receiver, handoff = self.factory_handoff()
+        self.client.force_login(receiver)
+        self.assertIn(handoff.code, self.client.get('/modules/handoffs/export/').content.decode('utf-8-sig'))
+        m.RolePermissionOverride.objects.create(organization=factory, role='engineer', module='handoffs',
+                                               action='export', allowed=False)
+        permissions.invalidate_overrides()
+        exported = self.client.get('/modules/handoffs/export/').content.decode('utf-8-sig')
+        self.assertNotIn(handoff.code, exported)
+        self.assertContains(self.client.get('/modules/handoffs/'), handoff.code)
+
+
+class StopSharingAdjustmentTests(ERPTestCase):
+    def setUp(self):
+        super().setUp()
+        from django.contrib.auth.models import User
+        from erp.services import collaboration
+        self.factory = m.Organization.objects.create(name='接单工厂', kind='factory')
+        self.receiver = User.objects.create_user('factory-planner', password='test-pass-2026')
+        self.agent = User.objects.create_user('factory-agent', password='test-pass-2026')
+        for user in (self.receiver, self.agent):
+            m.Membership.objects.create(user=user, organization=self.factory, role='planner', scope='org')
+        m.CollaborationRoute.objects.create(source=self.org, target=self.factory)
+        self.source = self.order(status='confirmed', owner=self.sales)
+        m.OrderLine.objects.create(order=self.source, name='柜体', quantity=1, unit_price=1000, line_total=1000)
+        self.handoff = collaboration.send_handoff(self.admin, self.source, self.factory, self.source.version)
+
+    def upload(self, user, name):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from erp.services import evidence
+        return evidence.upload_attachment(user, self.handoff,
+                                          SimpleUploadedFile(name, b'%PDF-1.7 stop-sharing fixture'), 'drawing',
+                                          share_confirmed=True, parent_version=self.handoff.version,
+                                          target_id=self.factory.pk)
+
+    def test_source_stop_sharing_follows_the_organization_matrix(self):
+        from tempfile import TemporaryDirectory
+        from django.test import override_settings
+        from erp.services import evidence
+        with TemporaryDirectory() as folder, override_settings(MEDIA_ROOT=folder):
+            item = self.upload(self.sales, '门店图纸.pdf')
+            self.assertTrue(evidence.evidence_permissions(self.manager, self.handoff).manage_sharing)
+            m.RolePermissionOverride.objects.create(organization=self.org, role='manager', module='handoffs',
+                                                    action='stop_share', allowed=False)
+            permissions.invalidate_overrides()
+            self.assertFalse(evidence.evidence_permissions(self.manager, self.handoff).manage_sharing)
+            self.assertFalse(evidence.can_stop_sharing(self.manager, self.handoff, item))
+            self.client.force_login(self.manager)
+            response = self.client.get(f'/modules/handoffs/{self.handoff.pk}/')
+            self.assertNotContains(response, f'data-url="/attachments/{item.pk}/stop-sharing/"')
+            with self.assertRaises(PermissionDenied):
+                evidence.stop_sharing_attachment(self.manager, item, item.version, self.handoff.version, '配置停用')
+
+    def test_factory_stop_sharing_needs_the_matrix_grant(self):
+        from tempfile import TemporaryDirectory
+        from django.test import override_settings
+        from erp.services import evidence
+        with TemporaryDirectory() as folder, override_settings(MEDIA_ROOT=folder):
+            item = self.upload(self.receiver, '工厂照片.pdf')
+            self.assertFalse(evidence.can_stop_sharing(self.agent, self.handoff, item))
+            self.assertFalse(evidence.evidence_permissions(self.agent, self.handoff).manage_factory_sharing)
+            m.RolePermissionOverride.objects.create(organization=self.factory, role='planner', module='handoffs',
+                                                    action='stop_share', allowed=True)
+            permissions.invalidate_overrides()
+            self.assertTrue(evidence.evidence_permissions(self.agent, self.handoff).manage_factory_sharing)
+            self.assertTrue(evidence.can_stop_sharing(self.agent, self.handoff, item))
+            evidence.stop_sharing_attachment(self.agent, item, item.version, self.handoff.version, '工厂停产换料')
+            item.refresh_from_db()
+            self.assertIsNotNone(item.archived_at)
