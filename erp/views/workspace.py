@@ -149,7 +149,7 @@ def organizations(request):
         'selected_role_label': access.role_label(role),
         'matrix': access.matrix(role, current.pk) if can_manage else [],
         'privileged': bool(current) and access.privileged(request.user, current.pk),
-        'members': members, 'accounts': access.candidate_accounts(current) if can_manage else [],
+        'members': members, 'accounts': access.account_choices(current) if can_manage else [],
         'manageable': manage_orgs,
     })
 

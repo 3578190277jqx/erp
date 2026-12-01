@@ -9,9 +9,9 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 
 from erp import models as m
-from erp.permission_catalog import ACTION_LABELS, MODULE_TITLES, actions_for
+from erp.permission_catalog import ACTION_LABELS, ALIASES, MODULE_TITLES, actions_for
 from erp.permissions import (accessible_organizations, base_allows, can, invalidate_overrides,
-                             member_orgs, memberships, override_value, role_allows)
+                             member_orgs, memberships, override_chain, override_value, role_allows)
 
 SENSITIVE_ROLES = frozenset({'boss', 'manager'})
 ROLE_VALUES = tuple(value for value, _ in m.ROLES)
@@ -70,32 +70,57 @@ def _audit(user, organization, code, action, before, after, object_id=None):
                                        action=action, before=before, after=after)
 
 
+def lock_organization(organization_id):
+    """Serialize every membership / matrix change of one organization.
+
+    Member changes race on the "at least one boss" rule, so they must share one
+    lock. PostgreSQL row locking makes the re-check after acquisition authoritative;
+    SQLite ignores ``FOR UPDATE`` but serializes writers anyway.
+    """
+    return m.Organization.objects.select_for_update().get(pk=organization_id)
+
+
+def _inherited(role, module, action, stored):
+    """What the chain would grant without this module's own row."""
+    for key in override_chain(module)[1:]:
+        if (key, action) in stored:
+            return stored[(key, action)]
+    return base_allows(role, module, action)
+
+
 @transaction.atomic
 def save_matrix(user, organization, role, desired, reset=False):
-    """Persist one role's adjustments; equal-to-default cells drop their row."""
+    """Persist one role's adjustments; cells equal to the inherited value drop their row.
+
+    A main module is processed before its aliases so a child module's row is only
+    written when the intent really differs from what the parent now grants.
+    """
     organization_id = organization.pk
     require_manage(user, organization_id)
     if role not in ROLE_VALUES:
         raise ValidationError('请选择有效的角色。')
     if role in SENSITIVE_ROLES and not privileged(user, organization_id):
         raise PermissionDenied('只有该组织的老板或系统管理员可以调整老板与店长的权限。')
-    existing = {(row.module, row.action): row
-                for row in m.RolePermissionOverride.objects.filter(organization_id=organization_id, role=role)}
+    lock_organization(organization_id)
+    rows = {(row.module, row.action): row
+            for row in m.RolePermissionOverride.objects.filter(organization_id=organization_id, role=role)}
+    stored = {key: row.allowed for key, row in rows.items()}
     changes = []
     if reset:
-        for row in existing.values():
-            changes.append({'module': row.module, 'action': row.action, 'before': row.allowed, 'after': None})
+        for (module, action), row in rows.items():
+            changes.append({'module': module, 'action': action, 'before': row.allowed, 'after': None})
             row.delete()
     else:
-        for module in MODULE_TITLES:
+        for module in sorted(MODULE_TITLES, key=lambda key: key in ALIASES):
             for action in actions_for(module):
                 target = f'{module}.{action}' in desired
-                default = base_allows(role, module, action)
-                row = existing.get((module, action))
-                if target == default:
+                inherited = _inherited(role, module, action, stored)
+                row = rows.get((module, action))
+                if target == inherited:
                     if row is not None:
                         changes.append({'module': module, 'action': action, 'before': row.allowed, 'after': None})
                         row.delete()
+                        stored.pop((module, action), None)
                     continue
                 if row is not None and row.allowed == target:
                     continue
@@ -108,6 +133,7 @@ def save_matrix(user, organization, role, desired, reset=False):
                     row.allowed, row.updated_by = target, user
                     row.full_clean()
                     row.save()
+                stored[(module, action)] = target
     if changes:
         invalidate_overrides()
         _audit(user, organization, f'PERM-{role}', 'permission_override',
@@ -140,14 +166,22 @@ def _guard_self(user, membership):
 
 
 def _membership_payload(membership):
-    return {'user': membership.user_id, 'role': membership.role, 'role_label': role_label(membership.role),
+    return {'membership': membership.pk, 'user': membership.user_id, 'role': membership.role,
+            'role_label': role_label(membership.role),
             'scope': membership.scope, 'scope_label': scope_label(membership.scope)}
+
+
+def _locked_membership(membership):
+    """Re-read the row under the organization lock; concurrent edits never interleave."""
+    lock_organization(membership.organization_id)
+    return m.Membership.objects.select_for_update().get(pk=membership.pk)
 
 
 @transaction.atomic
 def amend_membership(user, membership, role, scope):
+    require_manage(user, membership.organization_id)
+    membership = _locked_membership(membership)
     organization = membership.organization
-    require_manage(user, organization.pk)
     _guard_self(user, membership)
     _guard_role_change(user, organization.pk, role, scope, current_role=membership.role)
     if membership.role == 'boss' and role != 'boss' and _last_boss(membership):
@@ -169,6 +203,7 @@ def amend_membership(user, membership, role, scope):
 @transaction.atomic
 def add_membership(user, organization, account, role, scope):
     require_manage(user, organization.pk)
+    lock_organization(organization.pk)
     _guard_role_change(user, organization.pk, role, scope)
     if not account.is_active:
         raise ValidationError('请选择启用状态的账号。')
@@ -184,20 +219,35 @@ def add_membership(user, organization, account, role, scope):
 
 @transaction.atomic
 def remove_membership(user, membership):
+    require_manage(user, membership.organization_id)
+    membership = _locked_membership(membership)
     organization = membership.organization
-    require_manage(user, organization.pk)
     _guard_self(user, membership)
     if membership.role in SENSITIVE_ROLES and not privileged(user, organization.pk):
         raise PermissionDenied('只有该组织的老板或系统管理员可以移除老板、店长。')
     if membership.role == 'boss' and _last_boss(membership):
         raise ValidationError('组织必须保留至少一位老板。')
     before = _membership_payload(membership)
+    membership_id = membership.pk
     membership.delete()
-    _audit(user, organization, f'MEM-{before["user"]}', 'membership_removed', before, {}, object_id=before['user'] or 0)
+    _audit(user, organization, f'MEM-{membership_id}', 'membership_removed', before, {}, object_id=membership_id)
     return before
 
 
-def candidate_accounts(organization):
-    """Active accounts that hold no row in this organization yet."""
+def account_choices(organization):
+    """Every active account, annotated with the roles it already holds here.
+
+    Existing members stay selectable so a second role can be appended; the
+    duplicate (user, organization, role) check still rejects a repeat.
+    """
     User = get_user_model()
-    return User.objects.filter(is_active=True).exclude(memberships__organization=organization).order_by('username')[:200]
+    held = {}
+    for user_id, role in m.Membership.objects.filter(organization=organization).values_list('user_id', 'role'):
+        held.setdefault(user_id, []).append(role_label(role))
+    choices = []
+    for account in User.objects.filter(is_active=True).order_by('username')[:200]:
+        name = account.first_name or account.username
+        current = held.get(account.pk)
+        suffix = f'（已拥有：{"、".join(current)}）' if current else ''
+        choices.append((account.pk, f'{name} · {account.username}{suffix}'))
+    return choices

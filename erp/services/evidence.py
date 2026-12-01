@@ -56,14 +56,16 @@ def evidence_permissions(user,parent):
         receiver=handoff_upload_open(parent) and receiver_actor
         enabled=route_enabled(user,parent)
         write=source_edit or receiver and enabled
-        # The management membership itself must cover the source order; a
-        # broader sales membership cannot lend its data scope to manager/own.
+        # Stop-sharing rights come from the same organization matrix as every
+        # other action; the ownership rules below stay unchanged.
         manage=user.is_superuser or source_edit and any(
-            role_allows(member.role,'handoffs','stop_share')
+            role_allows(member.role,'handoffs','stop_share',parent.organization_id)
             and parent.order.organization_id in member_orgs(member)
             and (member.scope!='own' or parent.order.owner_id==user.pk)
             for member in memberships(user))
-        factory_manage=any(member.role in ('boss','manager') and member.scope!='own'
+        factory_manage=any(
+            role_allows(member.role,'handoffs','stop_share',parent.target_organization_id)
+            and member.scope!='own'
             and parent.target_organization_id in member_orgs(member) for member in memberships(user))
         return EvidencePermissions(True,write,source_read,manage,
                                    upload=write and enabled and handoff_upload_open(parent),

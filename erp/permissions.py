@@ -204,7 +204,9 @@ def scoped(user, model, organization=None, action='view'):
                 predicate |= condition
         qs = qs.filter(predicate)
     if model.module == 'handoffs' and action in ('view', 'export'):
-        incoming = accessible_organizations(user, 'handoffs', 'view')
+        # Incoming handoffs follow the same action as the caller: an organization
+        # may read a factory handoff but deny exporting it.
+        incoming = accessible_organizations(user, 'handoffs', action)
         qs = model.objects.filter(Q(pk__in=qs.values('pk')) | (Q(target_organization__in=incoming) & ~Q(status='withdrawn')))
     if org_id:
         qs = qs.filter(Q(organization_id=org_id) | Q(target_organization_id=org_id)) if model.module == 'handoffs' else qs.filter(organization_id=org_id)

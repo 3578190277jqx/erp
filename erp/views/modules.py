@@ -53,8 +53,8 @@ def record_for(request, module, pk):
     return get_object_or_404(scoped(request.user, module.model, active_org(request)), pk=pk)
 
 
-def filtered(request, module):
-    qs = scoped(request.user, module.model, active_org(request))
+def filtered(request, module, action='view'):
+    qs = scoped(request.user, module.model, active_org(request), action=action)
     if module.key=='customers' and request.GET.get('include_internal')!='1':qs=qs.filter(is_internal=False)
     parent_filter={'followups':('customer',m.Customer),'receipts':('purchase',m.Purchase)}.get(module.key)
     if parent_filter and request.GET.get(parent_filter[0]):
@@ -410,7 +410,9 @@ def batch(request, key):
 def export(request, key):
     module = module_for(key)
     authorize(request, module, 'export')
-    objects = list(filtered(request, module)[:10000])
+    # Export eligibility is per record: an organization adjustment may allow
+    # reading a row while denying its export, so the query never reuses view scope.
+    objects = list(filtered(request, module, 'export')[:10000])
     response = HttpResponse(content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = f'attachment; filename="{key}.csv"'
     response.write('\ufeff')
