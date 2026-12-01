@@ -3,6 +3,7 @@ from django.contrib.auth import views as auth
 from django.urls import path
 from erp.views import modules as v, workspace as w
 from erp.views import features as f
+from erp.views import access as p
 from erp.views.health import health
 
 urlpatterns = [
@@ -15,6 +16,10 @@ urlpatterns = [
     path('schedule/', w.schedule, name='schedule'),
     path('organizations/', w.organizations, name='organizations'),
     path('organizations/switch/', w.switch_organization, name='switch_organization'),
+    path('organizations/permissions/', p.save_matrix, name='permission_matrix'),
+    path('organizations/members/add/', p.add_member, name='permission_member_add'),
+    path('organizations/members/<int:pk>/', p.update_member, name='permission_member'),
+    path('organizations/members/<int:pk>/remove/', p.remove_member, name='permission_member_remove'),
     path('inventory/adjust/', v.inventory_adjust, name='inventory_adjust'),
     path('finance/order-plans/',f.payment_plan_choices,name='payment_plan_choices'),
     path('modules/<slug:key>/', v.list_records, name='list'),

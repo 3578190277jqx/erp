@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.db.models import Count, Sum, F
+from django.db.models import Count, Sum, F, Q
 from django.db.models.functions import TruncMonth
 from django.shortcuts import render, redirect
 from django.utils import timezone
@@ -12,6 +12,7 @@ from django.views.decorators.http import require_POST
 from erp import models as m
 from erp.permissions import scoped, can, accessible_organizations
 from erp.registry import MODULES
+from erp.services import access
 from .modules import active_org, finance_summary
 
 DONE = ['completed', 'cancelled', 'closed', 'received', 'delivered', 'approved', 'released', 'accepted', 'won', 'lost']
@@ -126,11 +127,45 @@ def schedule(request):
 @login_required
 def organizations(request):
     orgs = accessible_organizations(request.user)
-    memberships = m.Membership.objects.filter(organization__in=orgs).select_related('user', 'organization')
+    manage_orgs = access.manageable_organizations(request.user)
+    current = console_organization(request, orgs, manage_orgs)
+    can_manage = bool(current and can(request.user, 'permissions', 'edit', current.pk))
+    role = request.GET.get('role')
+    if role not in access.ROLE_VALUES:
+        role = 'sales'
+    members = []
+    rows = m.Membership.objects.select_related('user', 'organization')
     if not request.user.is_superuser:
-        memberships = memberships.filter(user=request.user)
-    return render(request, 'erp/organizations.html', {'organizations': orgs.select_related('parent'), 'memberships': memberships,
-                                                     'roles': m.ROLES})
+        rows = rows.filter(Q(organization_id__in=manage_orgs.values('pk')) | Q(user=request.user))
+    for member in rows.order_by('organization__name', 'role', 'user__username'):
+        allowed = can(request.user, 'permissions', 'edit', member.organization_id)
+        sensitive = member.role in access.SENSITIVE_ROLES and not access.privileged(request.user, member.organization_id)
+        members.append({'member': member, 'editable': allowed and not sensitive
+                        and (member.user_id != request.user.pk or request.user.is_superuser)})
+    return render(request, 'erp/organizations.html', {
+        'organizations': orgs.select_related('parent'), 'roles': m.ROLES,
+        'scopes': m.Membership._meta.get_field('scope').choices,
+        'current_org': current, 'can_manage': can_manage, 'selected_role': role,
+        'selected_role_label': access.role_label(role),
+        'matrix': access.matrix(role, current.pk) if can_manage else [],
+        'privileged': bool(current) and access.privileged(request.user, current.pk),
+        'members': members, 'accounts': access.candidate_accounts(current) if can_manage else [],
+        'manageable': manage_orgs,
+    })
+
+
+def console_organization(request, orgs, manage_orgs):
+    """The organization whose matrix is on screen: explicit, session, then first."""
+    seen = set()
+    for value in (request.GET.get('org'), request.session.get('organization_id')):
+        value = str(value or '').strip()
+        if not value.isdigit() or value in seen:
+            continue
+        seen.add(value)
+        found = manage_orgs.filter(pk=value).first() or orgs.filter(pk=value).first()
+        if found:
+            return found
+    return manage_orgs.first() or orgs.first()
 
 
 @login_required
