@@ -174,7 +174,10 @@ def _membership_payload(membership):
 def _locked_membership(membership):
     """Re-read the row under the organization lock; concurrent edits never interleave."""
     lock_organization(membership.organization_id)
-    return m.Membership.objects.select_for_update().get(pk=membership.pk)
+    try:
+        return m.Membership.objects.select_for_update().get(pk=membership.pk)
+    except m.Membership.DoesNotExist as exc:
+        raise ValidationError('该授权记录已不存在，请刷新页面。') from exc
 
 
 @transaction.atomic

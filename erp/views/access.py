@@ -29,6 +29,13 @@ def console_url(organization, role=None):
     return redirect(f'{reverse("organizations")}{query}')
 
 
+def manageable_membership(request, pk):
+    memberships = m.Membership.objects.select_related('organization', 'user').filter(
+        organization__in=access.manageable_organizations(request.user),
+    )
+    return get_object_or_404(memberships, pk=pk)
+
+
 def error_text(exc):
     return '；'.join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
 
@@ -55,7 +62,7 @@ def save_matrix(request):
 @login_required
 @require_POST
 def update_member(request, pk):
-    membership = get_object_or_404(m.Membership.objects.select_related('organization', 'user'), pk=pk)
+    membership = manageable_membership(request, pk)
     role = request.POST.get('role', membership.role)
     scope = request.POST.get('scope', membership.scope)
     try:
@@ -70,7 +77,7 @@ def update_member(request, pk):
 @login_required
 @require_POST
 def remove_member(request, pk):
-    membership = get_object_or_404(m.Membership.objects.select_related('organization', 'user'), pk=pk)
+    membership = manageable_membership(request, pk)
     organization = membership.organization
     try:
         access.remove_membership(request.user, membership)

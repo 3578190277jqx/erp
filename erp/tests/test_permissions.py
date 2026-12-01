@@ -10,6 +10,11 @@ from .base import ERPTestCase
 
 
 class PermissionMatrixTests(ERPTestCase):
+    def test_warehouse_uses_the_inventory_permission_row(self):
+        rows = {row['key']: row for row in access.matrix('warehouse', self.org.pk)}
+        self.assertIn('仓库', rows[m.Warehouse.module]['title'])
+        self.assertNotIn('warehouses', rows)
+
     def granted_role(self, role):
         return [f'{module}.{action}' for module in MODULE_TITLES for action in actions_for(module)
                 if base_allows(role, module, action)]
@@ -98,6 +103,12 @@ class PermissionMatrixTests(ERPTestCase):
 
 
 class PermissionConsoleTests(ERPTestCase):
+    def test_removed_membership_is_a_validation_error_on_stale_update(self):
+        membership = m.Membership.objects.get(user=self.peer, organization=self.org)
+        m.Membership.objects.filter(pk=membership.pk).delete()
+        with self.assertRaisesMessage(ValidationError, '授权记录已不存在'):
+            access.amend_membership(self.manager, membership, 'sales', 'own')
+
     def setUp(self):
         super().setUp()
         self.boss_account = self.make_user('boss-user', 'boss')
