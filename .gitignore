@@ -13,5 +13,7 @@ node_modules/
 output/
 .superpowers/
 .playwright-cli/
+.workbuddy/
+.serena/
 .worktrees/
 *.log
